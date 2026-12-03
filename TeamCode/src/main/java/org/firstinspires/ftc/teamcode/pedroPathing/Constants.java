@@ -60,7 +60,7 @@ public class Constants {
         Follower follower = new Follower(followerConstants, vision, drivetrain, pathConstraints) {
             @Override
             public void updateDrivetrain() {
-                if (vision.isNAN()) {
+                if (!vision.hasInFieldPose()) {
                     breakFollowing();
                     return;
                 }

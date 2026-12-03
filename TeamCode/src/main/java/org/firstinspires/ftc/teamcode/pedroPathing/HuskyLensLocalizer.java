@@ -41,9 +41,22 @@ public class HuskyLensLocalizer implements Localizer {
     public static double centerX = HuskyLensTagMath.DEFAULT_CENTER_X_PIXELS, centerY = 120;
     public static double tagWidthInches = HuskyLensTagMath.BIOBUZZ_TAG_WIDTH_INCHES;
 
+    // Nominal match-start centers from the public Team 19725 tag maps and FIRST's Hive geometry.
+    // Pedro's field center is (72, 72), red is at lower X, and the audience is at lower Y.
+    private static final String BIOBUZZ_START_TAGS =
+            "30,65.8,82.1,36.2;31,62.0,82.1,36.2;32,56.5,82.1,36.2;33,52.8,82.1,36.2;"
+            + "34,52.8,60.3,48.8;35,56.5,60.3,48.8;36,62.0,60.3,48.8;37,65.8,60.3,48.8;"
+            + "38,78.2,61.9,36.2;39,82.0,61.9,36.2;40,87.5,61.9,36.2;41,91.2,61.9,36.2;"
+            + "42,91.2,83.7,48.8;43,87.5,83.7,48.8;44,82.0,83.7,48.8;45,78.2,83.7,48.8";
+
     private static final int IMAGE_WIDTH = 320, IMAGE_HEIGHT = 240;
     private static final long POLL_INTERVAL_NS = 100_000_000;
     private static final long MAX_SAMPLE_AGE_NS = 300_000_000;
+    private static final int RECOVERY_READS = 3;
+    private static final double RECOVERY_POSITION_TOLERANCE = 3;
+    private static final double RECOVERY_HEADING_TOLERANCE = Math.toRadians(8);
+    private static final double RECOVERY_MAX_SPEED = 2;
+    private static final double RECOVERY_MAX_TURN_RATE = Math.toRadians(12);
 
     private final Localizer encoders;
     private final Map<Integer, HuskyLensPoseSolver.Tag> tags = new LinkedHashMap<>();
@@ -57,10 +70,15 @@ public class HuskyLensLocalizer implements Localizer {
     private boolean fieldPoseKnown;
     private boolean encodersHealthy = true;
     private long lastPoll, lastSample;
+    private Pose recoveryPose;
+    private int agreeingRecoveryReads;
+    private long lastRecoveryRead;
     private double targetHeading = Double.NaN;
     private int lastTargetId;
     private String reportedIds = "";
+    private String reportedPixels = "";
     private String cameraStatus = "Waiting for a camera frame";
+    private Pose visionPose;
 
     public HuskyLensLocalizer(HardwareMap hardwareMap) {
         this(hardwareMap, new DriveEncoderLocalizer(hardwareMap, Constants.localizerConstants));
@@ -103,10 +121,14 @@ public class HuskyLensLocalizer implements Localizer {
     }
 
     private String readTagMap() {
-        if (solver == null || !fixedLayoutMeasured) {
-            return "Enter the camera and surveyed tag measurements in Panels, then re-INIT";
+        if (solver == null) {
+            return "Invalid camera measurements in Panels";
         }
         Set<Integer> printedIds = new HashSet<>();
+        if (!fixedLayoutMeasured) {
+            addTagRows(printedIds, BIOBUZZ_START_TAGS);
+            return "BIOBUZZ start map";
+        }
         try {
             if (tag1X != 0 || tag1Y != 0 || tag1Height != 0) {
                 addTag(printedIds, tag1Id, tag1BlockId, tag1X, tag1Y, tag1Height);
@@ -117,25 +139,32 @@ public class HuskyLensLocalizer implements Localizer {
             if (tag3X != 0 || tag3Y != 0 || tag3Height != 0) {
                 addTag(printedIds, tag3Id, tag3BlockId, tag3X, tag3Y, tag3Height);
             }
-            for (String row : additionalFixedTags.split(";")) {
-                if (row.trim().isEmpty()) {
-                    continue;
-                }
-                String[] fields = row.trim().split(",", -1);
-                if (fields.length < 3 || fields.length > 5) {
-                    throw new IllegalArgumentException("Use printedId,x,y with optional height and learned ID");
-                }
-                double height = fields.length >= 4 ? Double.parseDouble(fields[3].trim()) : 0;
-                int learned = fields.length == 5 ? Integer.parseInt(fields[4].trim()) : 0;
-                addTag(printedIds, Integer.parseInt(fields[0].trim()), learned,
-                        Double.parseDouble(fields[1].trim()), Double.parseDouble(fields[2].trim()),
-                        height);
-            }
+            addTagRows(printedIds, additionalFixedTags);
         } catch (IllegalArgumentException invalidTag) {
             tags.clear();
             return "Tag map: " + invalidTag.getMessage();
         }
-        return tags.isEmpty() ? "Add surveyed tag centers, then re-INIT" : "";
+        if (tags.isEmpty()) {
+            addTagRows(printedIds, BIOBUZZ_START_TAGS);
+            return "BIOBUZZ start map";
+        }
+        return "";
+    }
+
+    private void addTagRows(Set<Integer> printedIds, String rows) {
+        for (String row : rows.split(";")) {
+            if (row.trim().isEmpty()) {
+                continue;
+            }
+            String[] fields = row.trim().split(",", -1);
+            if (fields.length < 3 || fields.length > 5) {
+                throw new IllegalArgumentException("Use printedId,x,y with optional height and learned ID");
+            }
+            double height = fields.length >= 4 ? Double.parseDouble(fields[3].trim()) : 0;
+            int learned = fields.length == 5 ? Integer.parseInt(fields[4].trim()) : 0;
+            addTag(printedIds, Integer.parseInt(fields[0].trim()), learned,
+                    Double.parseDouble(fields[1].trim()), Double.parseDouble(fields[2].trim()), height);
+        }
     }
 
     private void addTag(Set<Integer> printedIds, int printed, int learned, double x, double y, double height) {
@@ -168,12 +197,16 @@ public class HuskyLensLocalizer implements Localizer {
             blocks = camera.blocks();
         } catch (RuntimeException error) {
             lastSample = 0;
+            visionPose = null;
+            clearRecovery();
             cameraStatus = "HuskyLens read failed: " + error.getClass().getSimpleName();
             return;
         }
         long finished = System.nanoTime();
         if (finished - now > MAX_SAMPLE_AGE_NS) {
             lastSample = 0;
+            visionPose = null;
+            clearRecovery();
             cameraStatus = "HuskyLens frame timed out";
             return;
         }
@@ -204,6 +237,7 @@ public class HuskyLensLocalizer implements Localizer {
     private void readFrame(HuskyLens.Block[] blocks, long capturedAt) {
         lastSample = capturedAt;
         StringJoiner ids = new StringJoiner(", ");
+        StringJoiner pixels = new StringJoiner(" ");
         Map<Integer, HuskyLens.Block> unique = new LinkedHashMap<>();
         Set<Integer> duplicates = new HashSet<>();
         HuskyLens.Block target = null;
@@ -213,6 +247,7 @@ public class HuskyLensLocalizer implements Localizer {
             if (!inImage(block)) {
                 continue;
             }
+            pixels.add(block.id + "/" + block.x + "/" + block.y + "/" + block.width);
             if (block.id > 0 && unique.putIfAbsent(block.id, block) != null) {
                 duplicates.add(block.id);
             }
@@ -223,6 +258,7 @@ public class HuskyLensLocalizer implements Localizer {
             }
         }
         reportedIds = ids.toString();
+        reportedPixels = pixels.toString();
         if (solver == null) {
             cameraStatus = "Camera ready";
             return;
@@ -239,29 +275,97 @@ public class HuskyLensLocalizer implements Localizer {
                 }
             }
         }
-        HuskyLensPoseSolver.Fix fix = solver.estimate(observations, fieldPoseKnown ? pose : null,
-                headingBeforeFirstFix);
-        if (fix == null) {
-            if (fieldPoseKnown) {
-                cameraStatus = "Drive encoders (" + observations.size() + " usable tag centers)";
-            } else if (Double.isFinite(headingBeforeFirstFix)) {
-                cameraStatus = "Waiting for a usable mapped tag";
-            } else {
-                cameraStatus = "Enter a start heading or show two mapped tags";
-            }
-        } else {
-            applyFix(fix);
-            String tagCount = fix.tagCount == 1 ? "1 tag" : fix.tagCount + " tags";
-            String rangeMethod = fix.widthBasedCount > 0 ? ", width range" : "";
-            cameraStatus = (fix.hasHeading ? "Vision position + heading" : "Vision position + encoder heading")
-                    + " (" + tagCount + rangeMethod + ")";
-        }
+        updateFieldPose(observations, capturedAt);
 
         targetHeading = target != null && fieldPoseKnown
                 ? pose.getHeading() + solver.bearing(target.x, target.y) : Double.NaN;
         if (target != null) {
             lastTargetId = target.id;
         }
+    }
+
+    private void updateFieldPose(List<HuskyLensPoseSolver.Observation> observations, long capturedAt) {
+        HuskyLensPoseSolver.Fix fix = solver.estimate(observations, fieldPoseKnown ? pose : null,
+                headingBeforeFirstFix);
+        visionPose = null;
+        if (fix != null) {
+            clearRecovery();
+            visionPose = fix.pose;
+            applyFix(fix);
+            String tagCount = fix.tagCount == 1 ? "1 tag" : fix.tagCount + " tags";
+            String rangeMethod = "";
+            if (fix.bearingsOnly) {
+                rangeMethod = ", tag angles";
+            } else if (fix.widthBasedCount > 0) {
+                rangeMethod = ", width range";
+            }
+            cameraStatus = (fix.hasHeading ? "Vision position + heading" : "Vision position + encoder heading")
+                    + " (" + tagCount + rangeMethod + ")";
+        } else if (fieldPoseKnown && !HuskyLensPoseSolver.onField(pose.getX(), pose.getY())) {
+            recoverFieldPose(observations, capturedAt);
+        } else {
+            clearRecovery();
+            if (fieldPoseKnown) {
+                HuskyLensPoseSolver.Fix candidate = solver.estimate(observations, null, pose.getHeading());
+                visionPose = candidate == null ? null : candidate.pose;
+                cameraStatus = "Drive encoders (" + observations.size() + " usable tag centers, no vision fix)";
+            } else if (Double.isFinite(headingBeforeFirstFix)) {
+                cameraStatus = observations.isEmpty() ? "Waiting for a usable mapped tag"
+                        : "No in-field tag pose for the starting heading";
+            } else {
+                cameraStatus = "Enter a start heading or show two mapped tags";
+            }
+        }
+    }
+
+    private void recoverFieldPose(List<HuskyLensPoseSolver.Observation> observations, long capturedAt) {
+        if (observations.size() < 2) {
+            clearRecovery();
+            cameraStatus = "Encoder pose outside field. Waiting for two mapped tags";
+            return;
+        }
+        Pose speed = encoders.getVelocity();
+        if (!encodersHealthy || !finite(speed) || Math.hypot(speed.getX(), speed.getY()) > RECOVERY_MAX_SPEED
+                || Math.abs(speed.getHeading()) > RECOVERY_MAX_TURN_RATE) {
+            clearRecovery();
+            cameraStatus = "Encoder pose outside field. Hold still for vision recovery";
+            return;
+        }
+
+        // Keep the heading prior, but discard the impossible encoder position.
+        int minimumTags = observations.size() / 2 + 1;
+        HuskyLensPoseSolver.Fix candidate = solver.estimate(observations, null, pose.getHeading(), minimumTags);
+        if (candidate == null) {
+            clearRecovery();
+            cameraStatus = "Encoder pose outside field. No consistent tag pose";
+            return;
+        }
+
+        Pose next = candidate.pose;
+        visionPose = next;
+        if (recoveryPose == null || capturedAt - lastRecoveryRead > MAX_SAMPLE_AGE_NS
+                || Math.hypot(next.getX() - recoveryPose.getX(), next.getY() - recoveryPose.getY())
+                > RECOVERY_POSITION_TOLERANCE
+                || Math.abs(HuskyLensPoseSolver.angleDifference(next.getHeading(), recoveryPose.getHeading()))
+                > RECOVERY_HEADING_TOLERANCE) {
+            recoveryPose = next;
+            agreeingRecoveryReads = 0;
+        }
+        lastRecoveryRead = capturedAt;
+        agreeingRecoveryReads++;
+        if (agreeingRecoveryReads < RECOVERY_READS) {
+            cameraStatus = "Confirming vision recovery (" + agreeingRecoveryReads + "/" + RECOVERY_READS + ")";
+            return;
+        }
+
+        pose = next;
+        clearRecovery();
+        cameraStatus = "Vision recovered (" + candidate.tagCount + " tags)";
+    }
+
+    private void clearRecovery() {
+        recoveryPose = null;
+        agreeingRecoveryReads = 0;
     }
 
     private void applyFix(HuskyLensPoseSolver.Fix fix) {
@@ -343,6 +447,14 @@ public class HuskyLensLocalizer implements Localizer {
         return reportedIds.isEmpty() ? "None" : reportedIds;
     }
 
+    Pose getVisionPose() {
+        return visionPose;
+    }
+
+    String getReportedPixels() {
+        return lastSample == 0 ? "" : reportedPixels;
+    }
+
     public String getTargetStatus() {
         if (!canAim(System.nanoTime()) || !Double.isFinite(targetHeading)) {
             return "No visible target";
@@ -372,6 +484,10 @@ public class HuskyLensLocalizer implements Localizer {
     @Override public double getIMUHeading() { return encoders.getIMUHeading(); }
     @Override public boolean isNAN() { return !fieldPoseKnown || !encodersHealthy; }
 
+    boolean hasInFieldPose() {
+        return !isNAN() && HuskyLensPoseSolver.onField(pose.getX(), pose.getY());
+    }
+
     @Override public void setStartPose(Pose startPose) { setPose(startPose); }
 
     /** Seeds Pedro's field heading in radians when the camera will provide the initial position. */
@@ -384,6 +500,8 @@ public class HuskyLensLocalizer implements Localizer {
         totalHeading = 0;
         fieldPoseKnown = false;
         targetHeading = Double.NaN;
+        visionPose = null;
+        clearRecovery();
     }
 
     @Override
@@ -397,6 +515,8 @@ public class HuskyLensLocalizer implements Localizer {
         fieldPoseKnown = true;
         headingBeforeFirstFix = Double.NaN;
         targetHeading = Double.NaN;
+        visionPose = null;
+        clearRecovery();
     }
 
     private static boolean finite(Pose candidate) {

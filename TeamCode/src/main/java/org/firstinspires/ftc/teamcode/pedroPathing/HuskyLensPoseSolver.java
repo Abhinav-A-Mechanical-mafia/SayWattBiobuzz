@@ -15,6 +15,8 @@ final class HuskyLensPoseSolver {
     private static final double MAX_POSITION_CORRECTION = 18;
     private static final double MAX_HEADING_CORRECTION = Math.toRadians(40);
     private static final double MAX_SINGLE_TAG_CORRECTION = 10;
+    private static final double MIN_BEARING_DETERMINANT = Math.sin(Math.toRadians(6));
+    private static final double BEARING_ERROR_RADIANS = Math.toRadians(2);
 
     static final class Tag {
         final double x, y, height;
@@ -54,14 +56,38 @@ final class HuskyLensPoseSolver {
         final Pose pose;
         final int tagCount, widthBasedCount;
         final boolean hasHeading;
+        final boolean bearingsOnly;
         final double error;
 
-        Fix(Pose pose, int tagCount, int widthBasedCount, boolean hasHeading, double error) {
+        Fix(Pose pose, int tagCount, int widthBasedCount, boolean hasHeading, boolean bearingsOnly, double error) {
             this.pose = pose;
             this.tagCount = tagCount;
             this.widthBasedCount = widthBasedCount;
             this.hasHeading = hasHeading;
+            this.bearingsOnly = bearingsOnly;
             this.error = error;
+        }
+    }
+
+    private static final class Bearing {
+        final Tag tag;
+        final double nx, ny, lineOffset;
+
+        Bearing(Observation observation, double cameraHeading) {
+            tag = observation.tag;
+            double angle = cameraHeading + Math.atan2(observation.left, observation.forward);
+            nx = -Math.sin(angle);
+            ny = Math.cos(angle);
+            lineOffset = nx * tag.x + ny * tag.y;
+        }
+
+        double residual(Pose camera) {
+            double dx = tag.x - camera.getX(), dy = tag.y - camera.getY();
+            double ahead = ny * dx - nx * dy;
+            if (!(ahead > 0 && Math.hypot(dx, dy) <= MAX_RANGE_INCHES)) {
+                return Double.POSITIVE_INFINITY;
+            }
+            return Math.abs(Math.atan2(nx * dx + ny * dy, ahead)) / BEARING_ERROR_RADIANS;
         }
     }
 
@@ -126,6 +152,10 @@ final class HuskyLensPoseSolver {
     }
 
     Fix estimate(List<Observation> observations, Pose predicted, double headingBeforeFirstFix) {
+        return estimate(observations, predicted, headingBeforeFirstFix, 1);
+    }
+
+    Fix estimate(List<Observation> observations, Pose predicted, double headingBeforeFirstFix, int minimumTags) {
         double fieldHeading = predicted == null ? headingBeforeFirstFix : predicted.getHeading();
         Fix best = null;
         // Each separated pair proposes a pose. Refit using all observations that agree.
@@ -140,11 +170,21 @@ final class HuskyLensPoseSolver {
                     continue;
                 }
                 Pose seed = fitCamera(Arrays.asList(a, b), 0, true);
-                Fix candidate = evaluate(observations, seed, predicted, fieldHeading, true);
+                Fix candidate = evaluate(observations, seed, predicted, fieldHeading, true, minimumTags);
                 best = better(best, candidate);
             }
         }
-        if (best != null || !Double.isFinite(fieldHeading)) {
+        if (!Double.isFinite(fieldHeading)
+                || (best != null && best.tagCount > observations.size() / 2)) {
+            return best;
+        }
+
+        // Independent tag bearings can still agree when apparent widths or Hive heights differ.
+        Fix angleFix = estimateFromBearings(observations, predicted, fieldHeading, minimumTags);
+        if (angleFix != null) {
+            return angleFix;
+        }
+        if (best != null) {
             return best;
         }
 
@@ -153,13 +193,92 @@ final class HuskyLensPoseSolver {
         for (Observation observation : observations) {
             Pose seed = cameraFromPoint(observation.forward, observation.left,
                     observation.tag.x, observation.tag.y, cameraHeading);
-            best = better(best, evaluate(observations, seed, predicted, fieldHeading, false));
+            best = better(best, evaluate(observations, seed, predicted, fieldHeading, false, minimumTags));
         }
         return best;
     }
 
+    private Fix estimateFromBearings(List<Observation> observations, Pose predicted,
+                                     double fieldHeading, int minimumTags) {
+        int minimum = Math.max(minimumTags, Math.max(2, observations.size() / 2 + 1));
+        if (observations.size() < minimum) {
+            return null;
+        }
+        double cameraHeading = fieldHeading + cameraYaw;
+        List<Bearing> bearings = new ArrayList<>(observations.size());
+        for (Observation observation : observations) {
+            bearings.add(new Bearing(observation, cameraHeading));
+        }
+
+        Fix best = null;
+        for (int i = 0; i < bearings.size(); i++) {
+            Bearing a = bearings.get(i);
+            for (int j = i + 1; j < bearings.size(); j++) {
+                Bearing b = bearings.get(j);
+                double determinant = a.nx * b.ny - a.ny * b.nx;
+                if (Math.abs(determinant) < MIN_BEARING_DETERMINANT
+                        || Math.hypot(a.tag.x - b.tag.x, a.tag.y - b.tag.y) < MIN_BASELINE_INCHES) {
+                    continue;
+                }
+                // Intersect the two lines through the mapped tags in the observed directions.
+                Pose seed = new Pose((a.lineOffset * b.ny - a.ny * b.lineOffset) / determinant,
+                        (a.nx * b.lineOffset - a.lineOffset * b.nx) / determinant, cameraHeading);
+                best = better(best, evaluateBearings(bearings, seed, predicted, minimum));
+            }
+        }
+        return best;
+    }
+
+    private Fix evaluateBearings(List<Bearing> bearings, Pose seed, Pose predicted, int minimum) {
+        List<Bearing> agreeing = new ArrayList<>();
+        double xx = 0, xy = 0, yy = 0, xOffset = 0, yOffset = 0;
+        for (Bearing bearing : bearings) {
+            if (bearing.residual(seed) > 1) {
+                continue;
+            }
+            agreeing.add(bearing);
+            xx += bearing.nx * bearing.nx;
+            xy += bearing.nx * bearing.ny;
+            yy += bearing.ny * bearing.ny;
+            xOffset += bearing.nx * bearing.lineOffset;
+            yOffset += bearing.ny * bearing.lineOffset;
+        }
+        double determinant = xx * yy - xy * xy;
+        if (agreeing.size() < minimum || determinant < MIN_BEARING_DETERMINANT * MIN_BEARING_DETERMINANT) {
+            return null;
+        }
+
+        Pose camera = new Pose((yy * xOffset - xy * yOffset) / determinant,
+                (xx * yOffset - xy * xOffset) / determinant, seed.getHeading());
+        Pose robot = robotFromCamera(camera);
+        if (!onField(robot.getX(), robot.getY())) {
+            return null;
+        }
+        double error = 0;
+        int inliers = 0;
+        for (Bearing bearing : agreeing) {
+            double residual = bearing.residual(camera);
+            if (residual <= 1) {
+                error += residual * residual;
+                inliers++;
+            }
+        }
+        if (inliers < minimum) {
+            return null;
+        }
+        error /= inliers;
+        if (predicted != null) {
+            double distance = Math.hypot(robot.getX() - predicted.getX(), robot.getY() - predicted.getY());
+            if (distance > MAX_POSITION_CORRECTION) {
+                return null;
+            }
+            error += 0.025 * distance;
+        }
+        return new Fix(robot, inliers, 0, false, true, error);
+    }
+
     private Fix evaluate(List<Observation> observations, Pose seed, Pose predicted,
-                         double fieldHeading, boolean fitHeading) {
+                         double fieldHeading, boolean fitHeading, int minimumTags) {
         List<Observation> agreeing = new ArrayList<>();
         for (Observation observation : observations) {
             if (observation.residual(seed) <= 1) {
@@ -170,16 +289,14 @@ final class HuskyLensPoseSolver {
         if (!fitHeading && predicted == null) {
             minimum = observations.size() / 2 + 1;
         }
+        minimum = Math.max(minimum, minimumTags);
         if (agreeing.size() < minimum) {
             return null;
         }
 
         Pose camera = fitCamera(agreeing, seed.getHeading(), fitHeading);
-        double heading = camera.getHeading() - cameraYaw;
-        Pose robot = new Pose(
-                camera.getX() - cameraForward * Math.cos(heading) + cameraLeft * Math.sin(heading),
-                camera.getY() - cameraForward * Math.sin(heading) - cameraLeft * Math.cos(heading),
-                heading);
+        Pose robot = robotFromCamera(camera);
+        double heading = robot.getHeading();
         if (!onField(robot.getX(), robot.getY())) {
             return null;
         }
@@ -213,7 +330,14 @@ final class HuskyLensPoseSolver {
             }
             error += 0.025 * distance;
         }
-        return new Fix(robot, inliers, widthBasedCount, fitHeading, error);
+        return new Fix(robot, inliers, widthBasedCount, fitHeading, false, error);
+    }
+
+    private Pose robotFromCamera(Pose camera) {
+        double heading = camera.getHeading() - cameraYaw;
+        return new Pose(camera.getX() - cameraForward * Math.cos(heading) + cameraLeft * Math.sin(heading),
+                camera.getY() - cameraForward * Math.sin(heading) - cameraLeft * Math.cos(heading),
+                heading);
     }
 
     private static Pose fitCamera(List<Observation> observations, double heading, boolean fitHeading) {

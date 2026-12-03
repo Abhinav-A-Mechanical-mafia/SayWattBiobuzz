@@ -36,6 +36,7 @@ import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.CRServo;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.util.ElapsedTime;
 
 //region
@@ -66,8 +67,8 @@ import com.qualcomm.robotcore.util.ElapsedTime;
  * Use Android Studio to Copy this Class, and Paste it into your team's code folder with a new name.
  * Remove or comment out the @Disabled line to add this OpMode to the Driver Station OpMode list
  */
-//endregion
-@TeleOp(name="Test Drive Mode", group="Linear OpMode")
+//endregionX
+@TeleOp(name="Drive Mode", group="Linear OpMode")
 public class TestDriveCode extends LinearOpMode {
 
     private ElapsedTime runtime = new ElapsedTime();
@@ -80,7 +81,7 @@ public class TestDriveCode extends LinearOpMode {
     private CRServo servoRight = null;
     private DcMotor intakeMotorFirst = null;
     private DcMotor pollenShooter = null;
-    private CRServo pollenGate = null;
+    private Servo pollenGate = null;
     //endregion
 
     @Override
@@ -98,7 +99,7 @@ public class TestDriveCode extends LinearOpMode {
         servoRight = hardwareMap.get(CRServo.class, "servo_right");
         intakeMotorFirst = hardwareMap.get(DcMotor.class, "intake_first");
         pollenShooter = hardwareMap.get(DcMotor.class, "pollen_shooter");
-        pollenGate = hardwareMap.get(CRServo.class, "pollen_gate");
+        pollenGate = hardwareMap.get(Servo.class, "pollen_gate");
 //
 //        // ########################################################################################
 //        // !!!            IMPORTANT Drive Information. Test your motor directions.            !!!!!
@@ -115,6 +116,7 @@ public class TestDriveCode extends LinearOpMode {
         frontRightDrive.setDirection(DcMotor.Direction.FORWARD);
         backRightDrive.setDirection(DcMotor.Direction.FORWARD);
         intakeMotorFirst.setDirection(DcMotorSimple.Direction.REVERSE);
+        pollenGate.setDirection(Servo.Direction.FORWARD);
 
         //Below makes sure that the robot brakes when the motor power is 0 instead of moving a bit
 
@@ -124,7 +126,6 @@ public class TestDriveCode extends LinearOpMode {
         backRightDrive.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
         intakeMotorFirst.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
         pollenShooter.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
-//endregion
 
 
         // Wait for the game to start (driver presses START)
@@ -142,24 +143,22 @@ public class TestDriveCode extends LinearOpMode {
 
             // POV Mode uses left joystick to go forward & strafe, and right joystick to rotate.
             //**This Code is meant to be here**
-            //double axial   = -gamepad1.left_stick_y;  // Note: pushing stick forward gives negative value
-            //double lateral =  gamepad1.left_stick_x;
-            //double yaw     =  gamepad1.right_stick_x;
+//            double axial   = gamepad1.left_stick_y;  // Note: pushing stick forward gives negative value
+            double yaw =  gamepad1.left_stick_x;
+            double lateral     =  gamepad1.right_stick_x;
 
             double axialPower = 0;
-            if (gamepad1.y) axialPower = 1.0;
-            else if (gamepad1.a) axialPower = -1.0;
-
-            double lateralPower = 0;
-            if (gamepad1.dpad_right) lateralPower = 1.0;
-            else if (gamepad1.dpad_left) lateralPower = -1.0;
-
-            double yawPower = 0;
-            if (gamepad1.b) yawPower = 1.0;
-
-            else if (gamepad1.x) yawPower = -1.0;
+            axialPower = (gamepad1.left_trigger - gamepad1.right_trigger);
+//
+//            double lateralPower = 0;
+//            if (gamepad1.dpad_right) lateralPower = 1.0;
+//            else if (gamepad1.dpad_left) lateralPower = -1.0;
+//
+//            double yawPower = 0;
+//            if (gamepad1.b) yawPower = 1.0;
+//            else if (gamepad1.x) yawPower = -1.0;
             double servoPower = 0;
-            if(gamepad2.a){
+            if(gamepad2.b){
                 servoPower = 1.0;
             }else{
                 servoPower = 0;
@@ -167,9 +166,15 @@ public class TestDriveCode extends LinearOpMode {
             double IntakeFirstPower = 0;
             if(gamepad2.x){
                 IntakeFirstPower = 1.0;
-            }else {
+            }else if(!gamepad2.x && !gamepad2.a) {
                 IntakeFirstPower = 0;
             }
+            if(gamepad2.a){
+                IntakeFirstPower = -1.0;
+            }else if(!gamepad2.x && !gamepad2.a) {
+            IntakeFirstPower = 0;
+        }
+
             double pollenShooterOn = 0;
             if(gamepad2.y){
                 pollenShooterOn = 1.0;
@@ -177,17 +182,17 @@ public class TestDriveCode extends LinearOpMode {
                 pollenShooterOn = 0;
             }
             if (gamepad2.right_bumper && !previousRightBumper) {
-                pollenShooterPower = Math.min(1.0, pollenShooterPower + 0.1);
+                pollenShooterPower = Math.min(1.0, pollenShooterPower + 0.05);
             }
 
             if (gamepad2.left_bumper && !previousLeftBumper) {
-                pollenShooterPower = Math.max(0.0, pollenShooterPower - 0.1);
+                pollenShooterPower = Math.max(0.0, pollenShooterPower - 0.05);
             }
             double pollenAdvance = 0;
             if(gamepad2.dpad_up){
-                pollenAdvance = -1.0;
+                pollenAdvance = 0.13;
             }else {
-                pollenAdvance = 0;
+                pollenAdvance = 0.3;
             }
 
             previousRightBumper = gamepad2.right_bumper;
@@ -195,11 +200,16 @@ public class TestDriveCode extends LinearOpMode {
 
 
             // Combine the joystick requests for each axis-motion to determine each wheel's power.
-            // Set up a variable for each drive wheel to save the power level for telemetry.
-            double frontLeftPower  = axialPower + lateralPower + yawPower;
-            double frontRightPower = axialPower - lateralPower - yawPower;
-            double backLeftPower   = axialPower - lateralPower + yawPower;
-            double backRightPower  = axialPower + lateralPower - yawPower;
+//            // Set up a variable for each drive wheel to save the power level for telemetry.
+//            double frontLeftPower  = axialPower + lateralPower + yawPower;
+//            double frontRightPower = axialPower - lateralPower - yawPower;
+//            double backLeftPower   = axialPower - lateralPower + yawPower;
+//            double backRightPower  = axialPower + lateralPower - yawPower;
+
+            double frontLeftPower  = axialPower + lateral + yaw;
+            double frontRightPower = axialPower - lateral - yaw;
+            double backLeftPower   = axialPower - lateral + yaw;
+            double backRightPower  = axialPower + lateral - yaw;
 
             if(gamepad1.left_bumper){
                 frontLeftPower = frontLeftPower *0.5;
@@ -251,7 +261,7 @@ public class TestDriveCode extends LinearOpMode {
             }else if(pollenShooterOn == 0){
                 pollenShooter.setPower(0);
             }
-            pollenGate.setPower(pollenAdvance);
+            pollenGate.setPosition(pollenAdvance);
 
             // Show the elapsed game time and wheel power.
             telemetry.addData("Status", "Run Time: " + runtime.toString());

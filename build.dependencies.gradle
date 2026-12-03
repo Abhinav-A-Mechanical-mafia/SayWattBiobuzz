@@ -22,5 +22,9 @@ dependencies {
     implementation 'com.pedropathing:telemetry:1.0.0'
     implementation "com.bylazar:fullpanels:1.0.20"
     implementation "com.bylazar:panels:1.0.9"
+    implementation "com.bylazar:gamepad:1.0.6"
+    implementation "com.bylazar:themes:1.0.5"
+    implementation "com.bylazar:capture:1.0.5"
+    implementation "com.bylazar:field:1.0.10"
 }
 

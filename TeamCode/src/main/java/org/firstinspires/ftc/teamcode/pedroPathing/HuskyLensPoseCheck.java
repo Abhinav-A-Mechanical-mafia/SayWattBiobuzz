@@ -29,9 +29,10 @@ public class HuskyLensPoseCheck extends LinearOpMode {
         }
 
         while (opModeInInit()) {
+            readStartingHeading(vision);
             follower.updatePose();
             reportPose(follower, vision);
-            telemetry.addLine("Verify the field pose and learned tag IDs before running the short path.");
+            telemetry.addLine("Set heading with D-pad. Up scoring, down audience, left red, right blue.");
             telemetry.update();
             sleep(30);
         }
@@ -40,7 +41,7 @@ public class HuskyLensPoseCheck extends LinearOpMode {
         boolean autonomous = startOnOpModeStart();
         if (autonomous && opModeIsActive()) {
             follower.updatePose();
-            if (vision.isNAN()) {
+            if (!vision.hasInFieldPose()) {
                 telemetry.addLine("Auto canceled. Get a vision fix or enter the measured start pose.");
                 telemetry.update();
                 return;
@@ -55,7 +56,8 @@ public class HuskyLensPoseCheck extends LinearOpMode {
                     follower.breakFollowing();
                 }
                 follower.update();
-                if (!autonomous && gamepad1.aWasPressed() && !stopPath && !vision.isNAN() && !follower.isBusy()) {
+                if (!autonomous && gamepad1.aWasPressed() && !stopPath
+                        && vision.hasInFieldPose() && !follower.isBusy()) {
                     pathTimer.reset();
                     startShortPath(follower, vision);
                 }
@@ -77,10 +79,28 @@ public class HuskyLensPoseCheck extends LinearOpMode {
         return false;
     }
 
+    private void readStartingHeading(HuskyLensLocalizer vision) {
+        if (gamepad1.dpadUpWasPressed()) {
+            vision.setStartingFieldHeading(Math.PI / 2);
+        } else if (gamepad1.dpadDownWasPressed()) {
+            vision.setStartingFieldHeading(3 * Math.PI / 2);
+        } else if (gamepad1.dpadLeftWasPressed()) {
+            vision.setStartingFieldHeading(Math.PI);
+        } else if (gamepad1.dpadRightWasPressed()) {
+            vision.setStartingFieldHeading(0);
+        }
+    }
+
     private void reportPose(Follower follower, HuskyLensLocalizer vision) {
         telemetry.addData("Localization", vision.getStatus());
         telemetry.addData("Reported tag IDs", vision.getReportedIds());
         telemetry.addData("Aim target", vision.getTargetStatus());
+        Pose visionPose = vision.getVisionPose();
+        if (visionPose != null) {
+            telemetry.addData("Vision X/Y (in)", "%.1f / %.1f", visionPose.getX(), visionPose.getY());
+        } else if (!vision.getReportedPixels().isEmpty()) {
+            telemetry.addData("Tag pixels (ID/x/y/width)", vision.getReportedPixels());
+        }
         if (!vision.isNAN()) {
             Pose current = follower.getPose();
             telemetry.addData("Pedro X/Y (in)", "%.1f / %.1f", current.getX(), current.getY());
